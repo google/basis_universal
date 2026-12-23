@@ -19639,7 +19639,8 @@ namespace basist
 				return false;
 			}
 
-			if (m_header.m_sgd_byte_offset.get_uint64() + m_header.m_sgd_byte_length.get_uint64() > m_data_size)
+			if ((m_header.m_sgd_byte_offset.get_uint64() > m_data_size) ||
+				(m_header.m_sgd_byte_length.get_uint64() > (m_data_size - m_header.m_sgd_byte_offset.get_uint64())))
 			{
 				BASISU_DEVEL_ERROR("ktx2_transcoder::init: Supercompression global data offset and/or length is too high\n");
 				return false;
@@ -20083,6 +20084,17 @@ namespace basist
 		}
 		else if ((m_header.m_supercompression_scheme == KTX2_SS_UASTC_HDR_6x6I) || (m_header.m_supercompression_scheme == KTX2_SS_XUASTC_LDR))
 		{
+			if ((m_header.m_supercompression_scheme == KTX2_SS_UASTC_HDR_6x6I) && (m_format != basis_tex_format::cUASTC_HDR_6x6_INTERMEDIATE))
+			{
+				BASISU_DEVEL_ERROR("ktx2_transcoder::start_transcoding: KTX2_SS_UASTC_HDR_6x6I supercompression requires cUASTC_HDR_6x6_INTERMEDIATE format\n");
+				return false;
+			}
+			if ((m_header.m_supercompression_scheme == KTX2_SS_XUASTC_LDR) && !basis_tex_format_is_xuastc_ldr(m_format))
+			{
+				BASISU_DEVEL_ERROR("ktx2_transcoder::start_transcoding: KTX2_SS_XUASTC_LDR supercompression requires an XUASTC LDR format\n");
+				return false;
+			}
+
 			// UASTC HDR 6x6 and XUASTC LDR 4x4-12x12 require an array of slice offset/len structs to determine where the compressed data starts for each independent compressed texture slice.
 			if (m_slice_offset_len_descs.size())
 				return true;
@@ -20326,7 +20338,11 @@ namespace basist
 			const uint32_t num_blocks6_y = (level_height + 5) / 6;
 
 			// Compute length and offset to uncompressed 2D UASTC texture data, given the face/layer indices.
-			assert(uncomp_level_data_size == m_levels[level_index].m_uncompressed_byte_length.get_uint64());
+			if (uncomp_level_data_size != m_levels[level_index].m_uncompressed_byte_length.get_uint64())
+			{
+				BASISU_DEVEL_ERROR("ktx2_transcoder::transcode_image_level: m_uncompressed_byte_length is invalid\n");
+				return false;
+			}
 
 			const uint64_t total_2D_image_size = (uint64_t)num_blocks6_x * num_blocks6_y * sizeof(astc_helpers::astc_block);
 
@@ -20465,7 +20481,11 @@ namespace basist
 			// UASTC LDR 4x4 and UASTC HDR 4x4
 			
 			// Compute length and offset to uncompressed 2D UASTC texture data, given the face/layer indices.
-			assert(uncomp_level_data_size == m_levels[level_index].m_uncompressed_byte_length.get_uint64());
+			if (uncomp_level_data_size != m_levels[level_index].m_uncompressed_byte_length.get_uint64())
+			{
+				BASISU_DEVEL_ERROR("ktx2_transcoder::transcode_image_level: m_uncompressed_byte_length is invalid\n");
+				return false;
+			}
 			const uint64_t total_2D_image_size = (uint64_t)num_blocks4_x * num_blocks4_y * KTX2_UASTC_BLOCK_SIZE;
 						
 			const uint64_t uncomp_ofs = (layer_index * m_header.m_face_count + face_index) * total_2D_image_size;
@@ -20578,24 +20598,46 @@ namespace basist
 		return true;
 	}
 
+	static bool compute_ktx2_image_count(const ktx2_header& header, uint32_t& out_image_count)
+	{
+		const uint64_t image_count64 = static_cast<uint64_t>(basisu::maximum<uint32_t>(header.m_layer_count, 1)) * header.m_face_count * header.m_level_count;
+		if ((image_count64 == 0) || (image_count64 > UINT32_MAX))
+			return false;
+		out_image_count = static_cast<uint32_t>(image_count64);
+		return true;
+	}
+
 	bool ktx2_transcoder::read_slice_offset_len_global_data(bool read_std_structs)
 	{
-		const uint32_t image_count = basisu::maximum<uint32_t>(m_header.m_layer_count, 1) * m_header.m_face_count * m_header.m_level_count;
-		assert(image_count);
-		
+		uint32_t image_count = 0;
+		if (!compute_ktx2_image_count(m_header, image_count))
+		{
+			BASISU_DEVEL_ERROR("ktx2_transcoder::read_slice_offset_len_global_data: Invalid image count\n");
+			return false;
+		}
+
+		// Validate SGD length before allocating m_slice_offset_len_descs.
+		// SGD offset/length already sanity checked to be inside the file and after the KTX2 header.
+		const uint64_t desc_size = read_std_structs ? sizeof(ktx2_slice_offset_len_desc_std) : sizeof(ktx2_slice_offset_len_desc_orig);
+		const uint64_t expected_sgd_size = static_cast<uint64_t>(image_count) * desc_size;
+		if (m_header.m_sgd_byte_length.get_uint64() != expected_sgd_size)
+		{
+			BASISU_DEVEL_ERROR(read_std_structs
+				? "ktx2_transcoder::read_slice_offset_len_global_data: Invalid global data length (0)\n"
+				: "ktx2_transcoder::read_slice_offset_len_global_data: Invalid global data length (1)\n");
+			return false;
+		}
+
+		if (!m_slice_offset_len_descs.try_resize(image_count))
+		{
+			BASISU_DEVEL_ERROR("ktx2_transcoder::read_slice_offset_len_global_data: Out of memory\n");
+			return false;
+		}
+
 		const uint8_t* pSrc = m_pData + m_header.m_sgd_byte_offset.get_uint64();
 
-		m_slice_offset_len_descs.resize(image_count);
-
-		// SGD offset/length already sanity checked to be inside the file and after the KTX2 header.
 		if (read_std_structs)
 		{
-			if (m_header.m_sgd_byte_length.get_uint64() != image_count * sizeof(ktx2_slice_offset_len_desc_std))
-			{
-				BASISU_DEVEL_ERROR("ktx2_transcoder::read_slice_offset_len_global_data: Invalid global data length (0)\n");
-				return false;
-			}
-
 			const ktx2_slice_offset_len_desc_std* pSrc_std_descs = reinterpret_cast<const ktx2_slice_offset_len_desc_std*>(pSrc);
 
 			for (uint32_t i = 0; i < image_count; i++)
@@ -20607,13 +20649,7 @@ namespace basist
 		}
 		else
 		{
-			if (m_header.m_sgd_byte_length.get_uint64() != image_count * sizeof(ktx2_slice_offset_len_desc_orig))
-			{
-				BASISU_DEVEL_ERROR("ktx2_transcoder::read_slice_offset_len_global_data: Invalid global data length (1)\n");
-				return false;
-			}
-						
-			memcpy((void*)m_slice_offset_len_descs.data(), pSrc, sizeof(ktx2_slice_offset_len_desc_orig) * image_count);
+			memcpy((void*)m_slice_offset_len_descs.data(), pSrc, static_cast<size_t>(expected_sgd_size));
 		}
 
 		// Sanity check the image descs
@@ -20638,8 +20674,18 @@ namespace basist
 		//for (uint32_t i = 1; i < m_header.m_level_count; i++)
 		//	layer_pixel_depth += basisu::maximum<uint32_t>(m_header.m_pixel_depth >> i, 1);
 
-		const uint32_t image_count = basisu::maximum<uint32_t>(m_header.m_layer_count, 1) * m_header.m_face_count * m_header.m_level_count;
-		assert(image_count);
+		uint32_t image_count = 0;
+		if (!compute_ktx2_image_count(m_header, image_count))
+		{
+			BASISU_DEVEL_ERROR("ktx2_transcoder::decompress_etc1s_global_data: Invalid image count\n");
+			return false;
+		}
+
+		if (m_header.m_sgd_byte_length.get_uint64() < sizeof(ktx2_etc1s_global_data_header))
+		{
+			BASISU_DEVEL_ERROR("ktx2_transcoder::decompress_etc1s_global_data: SGD byte length is too small, file is invalid or corrupted\n");
+			return false;
+		}
 
 		const uint8_t* pSrc = m_pData + m_header.m_sgd_byte_offset.get_uint64();
 
@@ -20659,12 +20705,14 @@ namespace basist
 		}
 
 		// Sanity check the ETC1S header.
-		if ((sizeof(ktx2_etc1s_global_data_header) +
-			sizeof(ktx2_etc1s_image_desc) * image_count +
-			m_etc1s_header.m_endpoints_byte_length +
-			m_etc1s_header.m_selectors_byte_length +
-			m_etc1s_header.m_tables_byte_length +
-			m_etc1s_header.m_extended_byte_length) > m_header.m_sgd_byte_length.get_uint64())
+		const uint64_t total_sgd_bytes =
+			static_cast<uint64_t>(sizeof(ktx2_etc1s_global_data_header)) +
+			static_cast<uint64_t>(image_count) * sizeof(ktx2_etc1s_image_desc) +
+			static_cast<uint32_t>(m_etc1s_header.m_endpoints_byte_length) +
+			static_cast<uint32_t>(m_etc1s_header.m_selectors_byte_length) +
+			static_cast<uint32_t>(m_etc1s_header.m_tables_byte_length) +
+			static_cast<uint32_t>(m_etc1s_header.m_extended_byte_length);
+		if (total_sgd_bytes > m_header.m_sgd_byte_length.get_uint64())
 		{
 			BASISU_DEVEL_ERROR("ktx2_transcoder::decompress_etc1s_global_data: SGD byte length is too small, file is invalid or corrupted\n");
 			return false;
@@ -20676,8 +20724,8 @@ namespace basist
 			return false;
 		}
 		
-		memcpy((void *)m_etc1s_image_descs.data(), pSrc, sizeof(ktx2_etc1s_image_desc) * image_count);
-		pSrc += sizeof(ktx2_etc1s_image_desc) * image_count;
+		memcpy((void *)m_etc1s_image_descs.data(), pSrc, static_cast<size_t>(static_cast<uint64_t>(image_count) * sizeof(ktx2_etc1s_image_desc)));
+		pSrc += static_cast<uint64_t>(image_count) * sizeof(ktx2_etc1s_image_desc);
 
 		// Sanity check the ETC1S image descs
 		for (uint32_t i = 0; i < image_count; i++)
