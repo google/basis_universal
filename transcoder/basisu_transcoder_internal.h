@@ -313,7 +313,7 @@ namespace basist
 				next_code[i + 1] = (total = ((total + syms_using_codesize[i]) << 1));
 			}
 
-			if (((1U << basisu::cHuffmanMaxSupportedInternalCodeSize) != total) && (used_syms != 1U))
+			if (((1U << basisu::cHuffmanMaxSupportedInternalCodeSize) != total) && ((used_syms != 1U) || (syms_using_codesize[1] != 1U)))
 				return false;
 
 			for (int tree_next = -1, sym_index = 0; sym_index < (int)total_syms; ++sym_index)
@@ -375,7 +375,7 @@ namespace basist
 					if (idx < 0)
 						return false;
 					else if (idx >= (int)m_tree.size())
-						m_tree.resize(idx + 1);
+						m_tree.resize(static_cast<size_t>(idx | 1) + 1);
 										
 					if (!m_tree[idx])
 					{
@@ -400,7 +400,7 @@ namespace basist
 				if (idx < 0)
 					return false;
 				else if (idx >= (int)m_tree.size())
-					m_tree.resize(idx + 1);
+					m_tree.resize(static_cast<size_t>(idx | 1) + 1);
 
 				if (m_tree[idx] != 0)
 				{
